@@ -695,6 +695,42 @@ class Pair:
                 1,
             )
 
+        def scatter_fancy(positions, sel_shape, target_at, sel_key_at):
+            """Write a broadcast value through a fancy-index key.
+
+            NumPy broadcasts the assigned value to the shape of the
+            selected region and walks the index arrays in C order.
+            Decomposition per position still goes through the ordinary
+            scatter machinery, but each slab gets the value slice that
+            lands on it -- val[k_pos] is only right when the fancy axis
+            leads and the value carries one entry per position.
+            """
+            val_arr = np.asarray(Pair._value_of(val))
+            try:
+                wide = np.broadcast_to(val_arr, sel_shape)
+            except ValueError:
+                raise ValueError(
+                    f"shape mismatch: value array of shape {val_arr.shape} "
+                    f"could not be broadcast to indexing result of shape "
+                    f"{sel_shape}"
+                ) from None
+            val_pair = val if isinstance(val, Pair) else None
+            if val_pair is not None and val_pair.shape != sel_shape:
+                from .maps.numpy import _broadcast_to
+
+                val_pair = _broadcast_to(val_pair, sel_shape)
+            for pos in positions:
+                sel_key = sel_key_at(pos)
+                if val_pair is None:
+                    sub = wide[sel_key]
+                else:
+                    # The Pair now has selection axes; index the
+                    # positions the array key selects and keep the
+                    # slab axes whole.
+                    sub = val_pair[sel_key]
+                target = target_at(pos)
+                self[target if len(target) > 1 else target[0]] = sub
+
         if (
             sum(is_idx_arr(k) for k in parts) == 1
             and any(
@@ -705,39 +741,66 @@ class Pair:
                 for i, k in enumerate(parts)
             )
         ):
-            # one index array among full slices: decompose per element,
-            # each row-write handled by the ordinary scatter machinery
+            # one index array among full slices: the index array's
+            # shape replaces its axis in the selection, so e.g.
+            # m[:, cols] selects shape (rows, len(cols))
             ax = next(i for i, k in enumerate(parts) if is_idx_arr(k))
-            arr = np.asarray(parts[ax]).ravel()
-            scalar_val = np.ndim(Pair._value_of(val)) == 0
-            for k_pos, p in enumerate(arr):
-                sub = tuple(
-                    int(p) if i == ax else parts[i] for i in range(len(parts))
+            idx = np.asarray(parts[ax])
+            sel_shape = (
+                tuple(self.shape[:ax])
+                + idx.shape
+                + tuple(self.shape[ax + 1 :])
+            )
+
+            def target_at(p, ax=ax, idx=idx):
+                target = [
+                    int(idx[p]) if i == ax else parts[i]
+                    for i in range(len(parts))
+                ]
+                return tuple(target) + (slice(None),) * (
+                    self.ndim - len(target)
                 )
-                self[sub if len(sub) > 1 else sub[0]] = (
-                    val if scalar_val else val[k_pos]
-                )
+
+            def sel_key_at(p, ax=ax):
+                key = [slice(None)] * len(sel_shape)
+                for k, coord in enumerate(p):
+                    key[ax + k] = int(coord)
+                return tuple(key)
+
+            scatter_fancy(
+                np.ndindex(idx.shape), sel_shape, target_at, sel_key_at
+            )
             return
         if any(is_idx_arr(k) for k in parts) and all(
             is_idx_arr(k) or isinstance(k, (int, np.integer)) for k in parts
         ):
             # scatter through index arrays: concrete positions, so
-            # decompose into scalar writes (p[rows, cols] = v)
-            arrs = [np.asarray(k) for k in parts if is_idx_arr(k)]
-            arrays = np.broadcast_arrays(*arrs)
-            flat = [a.ravel() for a in arrays]
-            n = flat[0].size
-            for pos in range(n):
-                it = iter(flat)
+            # decompose into slab writes (p[rows, cols] = v)
+            arrays = np.broadcast_arrays(
+                *[np.asarray(k) for k in parts if is_idx_arr(k)]
+            )
+            it = iter(arrays)
+            part_vals = [
+                next(it) if is_idx_arr(k) else int(k) for k in parts
+            ]
+            bcast_shape = arrays[0].shape
+            sel_shape = bcast_shape + tuple(self.shape[len(parts) :])
+
+            def target_at(p, part_vals=part_vals):
                 target = tuple(
-                    int(k) if isinstance(k, (int, np.integer)) else int(next(it)[pos])
-                    for k in parts
+                    int(v[p]) if is_idx_arr(k) else v
+                    for k, v in zip(parts, part_vals, strict=True)
                 )
-                target = target if len(target) > 1 else target[0]
-                if np.ndim(Pair._value_of(val)) == 0:
-                    self[target] = val
-                else:
-                    self[target] = val[pos]
+                return target + (slice(None),) * (self.ndim - len(target))
+
+            def sel_key_at(p):
+                return tuple(p) + (slice(None),) * (
+                    len(sel_shape) - len(bcast_shape)
+                )
+
+            scatter_fancy(
+                np.ndindex(bcast_shape), sel_shape, target_at, sel_key_at
+            )
             return
         if isinstance(key, Pair):
             if Pair._is_condition(key.formula):
